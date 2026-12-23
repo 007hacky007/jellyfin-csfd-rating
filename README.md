@@ -76,3 +76,7 @@ If you prefer not to use the **File Transformation** plugin, you can manually in
    <script src="/Plugins/CsfdRatingOverlay/web/overlay.js"></script>
    ```
 3. Refresh your browser cache.
+
+## License
+
+The source code is MIT, see [LICENSE](LICENSE). The compiled plugin links against Jellyfin's GPLv3 packages, so the released binaries are covered by the GPLv3.
