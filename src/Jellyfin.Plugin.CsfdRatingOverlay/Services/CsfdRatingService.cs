@@ -211,40 +211,48 @@ public class CsfdRatingService
         }
 
         var normalizedTerm = term.Trim();
-        CsfdCacheEntry? entry = null;
 
         if (Guid.TryParse(normalizedTerm, out var guid))
         {
-            entry = await _cacheStore.GetAsync(NormalizeItemId(guid.ToString()), cancellationToken).ConfigureAwait(false);
-        }
-
-        if (entry == null)
-        {
-            var normalizedNoDashes = normalizedTerm.Replace("-", string.Empty, StringComparison.Ordinal);
-            var allEntries = await _cacheStore.GetAllAsync(cancellationToken).ConfigureAwait(false);
-            entry = allEntries.FirstOrDefault(e =>
+            var entry = await _cacheStore.GetAsync(NormalizeItemId(guid.ToString()), cancellationToken).ConfigureAwait(false);
+            if (entry != null)
             {
-                var entryIdNormalized = e.ItemId.Replace("-", string.Empty, StringComparison.Ordinal);
-                if (string.Equals(entryIdNormalized, normalizedNoDashes, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-
-                return !string.IsNullOrWhiteSpace(e.CsfdId) && string.Equals(e.CsfdId, normalizedTerm, StringComparison.OrdinalIgnoreCase);
-            });
+                return CreateDetails(new[] { entry });
+            }
         }
 
-        if (entry == null)
+        var normalizedNoDashes = normalizedTerm.Replace("-", string.Empty, StringComparison.Ordinal);
+        var allEntries = await _cacheStore.GetAllAsync(cancellationToken).ConfigureAwait(false);
+        var byItemId = allEntries.FirstOrDefault(e => string.Equals(
+            e.ItemId.Replace("-", string.Empty, StringComparison.Ordinal),
+            normalizedNoDashes,
+            StringComparison.OrdinalIgnoreCase));
+        if (byItemId != null)
         {
-            return null;
+            return CreateDetails(new[] { byItemId });
         }
 
-        var (title, year) = TryGetLibraryInfo(entry.ItemId);
+        var byCsfdId = allEntries
+            .Where(e => string.Equals(e.CsfdId, normalizedTerm, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(e => e.ItemId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return byCsfdId.Count == 0 ? null : CreateDetails(byCsfdId);
+    }
+
+    private CacheEntryDetails CreateDetails(IReadOnlyList<CsfdCacheEntry> entries)
+    {
+        var matches = entries.Select(e =>
+        {
+            var (title, year) = TryGetLibraryInfo(e.ItemId);
+            return new CacheEntryMatch { ItemId = e.ItemId, LibraryTitle = title, LibraryYear = year };
+        }).ToList();
+
         return new CacheEntryDetails
         {
-            Entry = entry,
-            LibraryTitle = title,
-            LibraryYear = year
+            Entry = entries[0],
+            LibraryTitle = matches[0].LibraryTitle,
+            LibraryYear = matches[0].LibraryYear,
+            Matches = matches
         };
     }
 
@@ -350,14 +358,65 @@ public class CsfdRatingService
             throw new InvalidOperationException("Item not found in cache and term is not a valid itemId");
         }
 
+        var percent = await GetOverrideRatingAsync(csfdId, cancellationToken).ConfigureAwait(false);
+        var cacheEntry = await ApplyOverrideAsync(targetItemId, entryDetails?.Entry, csfdId, percent, queryUsed, cancellationToken).ConfigureAwait(false);
+        InvalidateClientCacheVersion();
+        return cacheEntry;
+    }
+
+    /// <summary>
+    /// Overrides several items with the same ČSFD match. The rating is fetched once.
+    /// </summary>
+    public async Task<CacheEntryDetails> OverrideCacheEntriesAsync(IReadOnlyList<string> itemIds, string csfdId, string? queryUsed, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(csfdId))
+        {
+            throw new ArgumentException("CsfdId is required", nameof(csfdId));
+        }
+
+        var targets = new List<string>();
+        foreach (var itemId in itemIds)
+        {
+            if (!Guid.TryParse(itemId, out var guid))
+            {
+                throw new ArgumentException($"'{itemId}' is not a valid itemId", nameof(itemIds));
+            }
+
+            targets.Add(NormalizeItemId(guid.ToString()));
+        }
+
+        targets = targets.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (targets.Count == 0)
+        {
+            throw new ArgumentException("At least one itemId is required", nameof(itemIds));
+        }
+
+        var percent = await GetOverrideRatingAsync(csfdId, cancellationToken).ConfigureAwait(false);
+        var updated = new List<CsfdCacheEntry>();
+        foreach (var itemId in targets)
+        {
+            var entry = await _cacheStore.GetAsync(itemId, cancellationToken).ConfigureAwait(false);
+            updated.Add(await ApplyOverrideAsync(itemId, entry, csfdId, percent, queryUsed, cancellationToken).ConfigureAwait(false));
+        }
+
+        InvalidateClientCacheVersion();
+        return CreateDetails(updated);
+    }
+
+    private async Task<int?> GetOverrideRatingAsync(string csfdId, CancellationToken cancellationToken)
+    {
         var ratingResult = await _csfdClient.GetRatingPercentAsync(csfdId, cancellationToken).ConfigureAwait(false);
         if (!ratingResult.Success)
         {
             throw new Exception(ratingResult.Error ?? "Failed to fetch rating");
         }
 
-        var hasRating = ratingResult.Payload is not null;
-        var percent = ratingResult.Payload;
+        return ratingResult.Payload;
+    }
+
+    private async Task<CsfdCacheEntry> ApplyOverrideAsync(string targetItemId, CsfdCacheEntry? existing, string csfdId, int? percent, string? queryUsed, CancellationToken cancellationToken)
+    {
+        var hasRating = percent is not null;
         var stars = hasRating ? percent!.Value / 10.0 : (double?)null;
         var display = hasRating ? stars!.Value.ToString("0.0", CultureInfo.InvariantCulture) + " ⭐️" : null;
 
@@ -367,7 +426,7 @@ public class CsfdRatingService
             libraryItem = _libraryManager.GetItemById(libraryGuid);
         }
 
-        var cacheEntry = entryDetails?.Entry ?? new CsfdCacheEntry
+        var cacheEntry = existing ?? new CsfdCacheEntry
         {
             ItemId = targetItemId,
             CreatedUtc = DateTimeOffset.UtcNow
@@ -382,14 +441,13 @@ public class CsfdRatingService
         cacheEntry.MatchedYear = libraryItem?.ProductionYear ?? cacheEntry.MatchedYear;
         cacheEntry.Fingerprint = libraryItem != null ? MetadataFingerprint.Compute(libraryItem) : cacheEntry.Fingerprint;
         cacheEntry.AttemptedUtc = DateTimeOffset.UtcNow;
-        cacheEntry.AttemptCount = entryDetails?.Entry.AttemptCount ?? 0;
+        cacheEntry.AttemptCount = existing?.AttemptCount ?? 0;
         cacheEntry.LastError = null;
         cacheEntry.RetryAfterUtc = hasRating ? null : DateTimeOffset.UtcNow + TimeSpan.FromHours(24);
         cacheEntry.QueryUsed = queryUsed ?? cacheEntry.QueryUsed;
 
         await _cacheStore.UpsertAsync(cacheEntry, cancellationToken).ConfigureAwait(false);
         await PersistLibraryMetadataAsync(libraryItem, cacheEntry, cancellationToken).ConfigureAwait(false);
-        InvalidateClientCacheVersion();
         return cacheEntry;
     }
 

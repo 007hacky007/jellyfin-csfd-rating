@@ -596,6 +596,113 @@ public class CsfdRatingServiceTests
         }
     }
 
+    [Fact]
+    public async Task Override_BySharedCsfdId_ChangesEveryItemWithThatIdOnly()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "csfd-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            var plugin = CreatePlugin(tempRoot);
+            plugin.UpdateConfiguration(new PluginConfiguration
+            {
+                NativeRatingTarget = NativeRatingTarget.Both,
+                ClientCacheVersion = 0
+            });
+
+            var copies = new[] { "Movie 4K", "Movie CZ" }
+                .Select(name => new TestMovie { Id = Guid.NewGuid(), Name = name, ProviderIds = new Dictionary<string, string>() })
+                .ToList();
+            var other = new TestMovie { Id = Guid.NewGuid(), Name = "Other", ProviderIds = new Dictionary<string, string>() };
+
+            var libraryManager = new Mock<ILibraryManager>();
+            foreach (var movie in copies.Append(other))
+            {
+                libraryManager.Setup(x => x.GetItemById(movie.Id)).Returns(movie);
+            }
+
+            var cacheStore = new FileCsfdCacheStore(CreateAppPathsMock(tempRoot).Object, NullLogger<FileCsfdCacheStore>.Instance);
+            foreach (var (movie, csfdId) in new[] { (copies[0], "111"), (copies[1], "111"), (other, "222") })
+            {
+                await cacheStore.UpsertAsync(
+                    new CsfdCacheEntry { ItemId = movie.Id.ToString(), CsfdId = csfdId, Status = CsfdCacheEntryStatus.Resolved },
+                    CancellationToken.None);
+            }
+
+            var sut = new CsfdRatingService(
+                libraryManager.Object,
+                cacheStore,
+                new CsfdFetchQueue(Mock.Of<ICsfdFetchProcessor>(), NullLogger<CsfdFetchQueue>.Instance),
+                CreateClientReturningPercent(63),
+                NullLogger<CsfdRatingService>.Instance);
+
+            var found = await sut.FindCacheEntryAsync("111", CancellationToken.None);
+            Assert.Equal(copies.Select(m => m.Id.ToString()).Order(), found!.Matches.Select(m => m.ItemId).Order());
+            Assert.Equal(new[] { "Movie 4K", "Movie CZ" }, found.Matches.Select(m => m.LibraryTitle).Order());
+
+            var result = await sut.OverrideCacheEntriesAsync(found.Matches.Select(m => m.ItemId).ToList(), "9499", null, CancellationToken.None);
+
+            Assert.Equal(2, result.Matches.Count);
+            foreach (var movie in copies)
+            {
+                var entry = await cacheStore.GetAsync(movie.Id.ToString(), CancellationToken.None);
+                Assert.Equal("9499", entry!.CsfdId);
+                Assert.Equal(63, entry.Percent);
+                Assert.Equal("9499", movie.ProviderIds["Csfd"]);
+            }
+
+            Assert.Equal("222", (await cacheStore.GetAsync(other.Id.ToString(), CancellationToken.None))!.CsfdId);
+            Assert.False(other.UpdateCalled);
+            Assert.True(plugin.Configuration.ClientCacheVersion > 0);
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Override_ByItemId_LeavesOtherItemsWithTheSameCsfdId()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "csfd-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+
+        try
+        {
+            CreatePlugin(tempRoot).UpdateConfiguration(new PluginConfiguration());
+            var cacheStore = new FileCsfdCacheStore(CreateAppPathsMock(tempRoot).Object, NullLogger<FileCsfdCacheStore>.Instance);
+            var wrong = Guid.NewGuid().ToString();
+            var right = Guid.NewGuid().ToString();
+            foreach (var id in new[] { wrong, right })
+            {
+                await cacheStore.UpsertAsync(
+                    new CsfdCacheEntry { ItemId = id, CsfdId = "111", Status = CsfdCacheEntryStatus.Resolved },
+                    CancellationToken.None);
+            }
+
+            var sut = new CsfdRatingService(
+                Mock.Of<ILibraryManager>(),
+                cacheStore,
+                new CsfdFetchQueue(Mock.Of<ICsfdFetchProcessor>(), NullLogger<CsfdFetchQueue>.Instance),
+                CreateClientReturningPercent(63),
+                NullLogger<CsfdRatingService>.Instance);
+
+            var found = await sut.FindCacheEntryAsync(wrong, CancellationToken.None);
+            Assert.Equal(wrong, Assert.Single(found!.Matches).ItemId);
+
+            await sut.OverrideCacheEntriesAsync(new[] { wrong }, "9499", null, CancellationToken.None);
+
+            Assert.Equal("9499", (await cacheStore.GetAsync(wrong, CancellationToken.None))!.CsfdId);
+            Assert.Equal("111", (await cacheStore.GetAsync(right, CancellationToken.None))!.CsfdId);
+            await Assert.ThrowsAsync<ArgumentException>(() => sut.OverrideCacheEntriesAsync(new[] { "x" }, "9499", null, CancellationToken.None));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
     private static CsfdClient CreateClientReturningPercent(int percent)
     {
         var handler = new StaticResponseHandler($"""

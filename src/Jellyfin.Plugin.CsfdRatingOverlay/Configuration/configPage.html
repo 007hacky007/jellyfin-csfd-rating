@@ -213,7 +213,7 @@
 
                 <div class="verticalSection">
                     <h3 class="sectionTitle">Cache Lookup &amp; Override</h3>
-                    <p>Find cache entries by ItemId (with or without dashes) or ČSFD ID, review their details, and override them with a custom ČSFD selection.</p>
+                    <p>Find cache entries by ItemId (with or without dashes) or ČSFD ID, review their details, and override them with a custom ČSFD selection. A ČSFD ID finds every item that uses it, and the override changes all of them. Search by ItemId to change just one.</p>
                     <div class="inputContainer">
                         <input is="emby-input" type="text" id="cacheSearchTerm" placeholder="ItemId or ČSFD ID" />
                     </div>
@@ -250,6 +250,7 @@
                 currentMatchItemId: null,
                 currentMatchListTitle: '',
                 currentCacheItemId: null,
+                currentCacheItemIds: [],
                 currentCacheDetails: null,
 
                 loadConfiguration: function () {
@@ -540,6 +541,7 @@
                     }, function () {
                         Dashboard.hideLoadingMsg();
                         CsfdRatingOverlayConfig.currentCacheItemId = null;
+                        CsfdRatingOverlayConfig.currentCacheItemIds = [];
                         CsfdRatingOverlayConfig.currentCacheDetails = null;
                         document.querySelector('#cacheSearchResult').innerHTML = '<div class="listItem">No cache entry found.</div>';
                         document.querySelector('#cacheCsfdControls').style.display = 'none';
@@ -554,6 +556,9 @@
                     var entry = details.Entry || details;
                     this.currentCacheItemId = entry.ItemId;
                     this.currentCacheDetails = details;
+
+                    var matches = details.Matches && details.Matches.length ? details.Matches : [{ ItemId: entry.ItemId }];
+                    this.currentCacheItemIds = matches.map(function(m) { return m.ItemId; });
 
                     var meta = [];
                     if (details.LibraryTitle) {
@@ -572,6 +577,14 @@
 
                     var json = this.escapeHtml(JSON.stringify(entry, null, 2));
                     var html = '<div class="paperList">';
+                    if (matches.length > 1) {
+                        html += '<div class="listItemBodyText" style="font-weight: bold;">' + matches.length + ' items use this ČSFD ID. The override changes all of them:</div>';
+                        matches.forEach(function(m) {
+                            var title = m.LibraryTitle ? m.LibraryTitle + (m.LibraryYear ? ' (' + m.LibraryYear + ')' : '') : 'Not in the library';
+                            html += '<div class="listItemBodyText">' + CsfdRatingOverlayConfig.escapeHtml(title) + ' <span class="secondary">' + CsfdRatingOverlayConfig.escapeHtml(m.ItemId) + '</span></div>';
+                        });
+                        html += '<div class="listItemBodyText" style="margin-top: 0.75em;">Details of the first one:</div>';
+                    }
                     html += '<div class="listItemBodyText" style="font-weight: bold;">ItemId: ' + this.escapeHtml(entry.ItemId) + '</div>';
                     meta.forEach(function(m) { html += m; });
                     html += '<pre style="white-space: pre-wrap; margin-top: 0.5em;">' + json + '</pre>';
@@ -648,7 +661,7 @@
                     ApiClient.ajax({
                         type: 'POST',
                         url: ApiClient.getUrl('Plugins/CsfdRatingOverlay/csfd/cache/override'),
-                        data: JSON.stringify({ ItemIdOrTerm: this.currentCacheItemId, CsfdId: csfdId, QueryUsed: queryUsed }),
+                        data: JSON.stringify({ ItemIdOrTerm: this.currentCacheItemId, ItemIds: this.currentCacheItemIds, CsfdId: csfdId, QueryUsed: queryUsed }),
                         contentType: 'application/json',
                         dataType: 'json'
                     }).then(function (details) {
@@ -659,7 +672,8 @@
                         CsfdRatingOverlayConfig.renderCacheEntry(details);
                         CsfdRatingOverlayConfig.loadStatus();
                         CsfdRatingOverlayConfig.loadConfiguration();
-                        Dashboard.alert('Cache entry updated. Reload open Jellyfin pages to fetch the updated CSFD badge.');
+                        var count = CsfdRatingOverlayConfig.currentCacheItemIds.length;
+                        Dashboard.alert((count > 1 ? count + ' cache entries' : 'Cache entry') + ' updated. Reload open Jellyfin pages to fetch the updated CSFD badge.');
                     }, function (err) {
                         Dashboard.hideLoadingMsg();
                         Dashboard.alert('Override failed: ' + err);

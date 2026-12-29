@@ -161,13 +161,19 @@ public class CsfdRatingController : ControllerBase
     [Authorize(Roles = "Administrator")]
     public async Task<IActionResult> OverrideCache([FromBody] CacheOverrideRequest request, CancellationToken cancellationToken)
     {
-        if (request == null || string.IsNullOrWhiteSpace(request.ItemIdOrTerm) || string.IsNullOrWhiteSpace(request.CsfdId))
+        var several = request?.ItemIds is { Count: > 0 };
+        if (request == null || (!several && string.IsNullOrWhiteSpace(request.ItemIdOrTerm)) || string.IsNullOrWhiteSpace(request.CsfdId))
         {
-            return BadRequest("ItemIdOrTerm and CsfdId required");
+            return BadRequest("ItemIds or ItemIdOrTerm, and CsfdId required");
         }
 
         try
         {
+            if (several)
+            {
+                return Ok(await _ratingService.OverrideCacheEntriesAsync(request.ItemIds!, request.CsfdId, request.QueryUsed, cancellationToken));
+            }
+
             var entry = await _ratingService.OverrideCacheEntryAsync(request.ItemIdOrTerm, request.CsfdId, request.QueryUsed, cancellationToken);
             var details = await _ratingService.FindCacheEntryAsync(entry.ItemId, cancellationToken);
             return Ok(details ?? new CacheEntryDetails { Entry = entry });
